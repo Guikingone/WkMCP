@@ -470,13 +470,18 @@ Indexes the REDscript symbols (classes, methods, fields, enums, free functions) 
 | `maxResults` | int | no | Max results (default 100). |
 
 ### `type_check_scripts`
-Type-checks REDscript by running the game's bundled `scc` compiler over a scripts folder (default `<game>/r6/scripts`) and returning its diagnostics — the **semantic** layer `lint_script` can't reach: `scc` resolves game types/methods, so it catches `@wrapMethod`/`@addMethod` on an unresolved class, type mismatches, duplicate method replacements, missing-dependency imports, etc. **Non-destructive**: `scc` runs with `-no-exec` and its output bundle is forced to a throwaway temp file, so the game's `r6/cache/final.redscripts` is never written (snapshot-verified). Needs the game installed (`scc` ships with the REDmod component).
+Type-checks REDscript by running the game's bundled `scc` compiler over a scripts folder (default `<game>/r6/scripts`) and returning its diagnostics — the **semantic** layer `lint_script` can't reach: `scc` resolves game types/methods, so it catches `@wrapMethod`/`@addMethod` on an unresolved class, type mismatches, duplicate method replacements, missing-dependency imports, etc. By default it also compiles the RED4ext plugins' `Scripts` folders (`red4ext/plugins/*/Scripts`, e.g. Codeware), as the game does at launch, so their types resolve.
+
+**Non-destructive.** redscript 1.x replaces `scc.exe` (adding `scc_lib.dll`) and ignores `-outputCacheFile`. It always writes the bundle, its `.bk` backup and its logs under the root it derives from the first `-compile` folder. So with redscript's `scc`, the tool compiles in a **temp sandbox**: a copy of `r6/cache/final.redscripts` (+ `.bk`/`.ts`), with an empty sandbox `r6/scripts` passed first and the real folders after it. With the legacy CDPR `scc`, the output bundle is redirected to a temp file (`-outputCacheFile`, `-no-exec`). Either way, the game's `r6/cache` and `r6/logs` are snapshot-checked before and after. Needs the game installed (`scc` ships with the REDmod component).
+
+Diagnostics located inside `red4ext/plugins/` go to `diagnostics.frameworkErrors` / `frameworkErrorCount`, not into the verdict: a standalone `scc` can't reproduce everything the plugins register with the in-game compiler. If only those remain, `status` is `partial` and `ok` stays `true`. Output also reports `compiler` (`redscript` | `legacy`) and `pluginScriptDirs`.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `gamePath` | string | yes | Root folder of the Cyberpunk 2077 installation. |
 | `scriptsFolder` | string | no | Scripts folder to compile (default: `<game>/r6/scripts`). |
 | `maxDiagnostics` | int | no | Max diagnostics returned per severity (default 200). |
+| `includePluginScripts` | bool | no | Also compile `<game>/red4ext/plugins/*/Scripts` (default `true`). With `false`, their types are reported as unresolved. |
 
 ---
 
@@ -993,7 +998,10 @@ Searches in a CR2W (JSON) for objects whose field matches → **exact JSON path*
 | `maxResults` | int | no (default 100) | Max matches. |
 
 ### `diagnose_logs`
-Parses the 6 modding logs (redscript/RED4ext/ArchiveXL/TweakXL/Codeware/CET/REDmod), extracts/classifies the errors and maps known errors → fix.
+Parses the 7 modding logs (redscript/RED4ext/ArchiveXL/TweakXL/Codeware/CET/REDmod), extracts/classifies the errors and maps known errors → fix.
+- RED4ext and the frameworks write one timestamped log per launch (`red4ext-<date>.log`, `ArchiveXL-<date>.log`, …); the newest one is read.
+- Leveled logs are read by level: only error/critical/fatal lines count, and redscript 1.x source snippets don't.
+- A log last written before `bin/x64/Cyberpunk2077.exe` (i.e. before the last game update) is marked `stale: true` and kept out of the totals and diagnoses.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

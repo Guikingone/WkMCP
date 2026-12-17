@@ -2990,14 +2990,17 @@ public static class WolvenKitTools
                  "scripts folder (default <game>/r6/scripts) and returning its diagnostics — the " +
                  "semantic layer lint_script can't reach: scc resolves game types/methods, so it " +
                  "catches @wrapMethod/@addMethod on an unresolved class, type mismatches, duplicate " +
-                 "method replacements, missing-dependency imports, etc. NON-DESTRUCTIVE: scc runs " +
-                 "with -no-exec and its output bundle is forced to a throwaway temp file, so the " +
-                 "game's r6/cache/final.redscripts is never written (snapshot-verified). Needs the " +
-                 "game installed (scc ships with the REDmod component).")]
+                 "method replacements, missing-dependency imports, etc. By default it also compiles " +
+                 "the RED4ext plugins' Scripts folders (e.g. Codeware), as the game does at launch, " +
+                 "so their types resolve. NON-DESTRUCTIVE: with redscript 1.x's scc the compile runs " +
+                 "in a temp sandbox (a copy of the base bundle; logs and backups stay in temp); with " +
+                 "the legacy scc the output bundle is redirected to a temp file. The game's r6/cache " +
+                 "and r6/logs are snapshot-verified. Needs the game installed (scc ships with REDmod).")]
     public static async Task<string> TypeCheckScripts(
         [Description("Root folder of the Cyberpunk 2077 installation.")] string gamePath,
         [Description("Scripts folder to compile (default: <game>/r6/scripts).")] string? scriptsFolder = null,
         [Description("Max diagnostics returned per severity (default 200).")] int maxDiagnostics = 200,
+        [Description("Also compile <game>/red4ext/plugins/*/Scripts (Codeware, etc.), as the game does at launch. Default true; false reports their types as unresolved.")] bool includePluginScripts = true,
         CancellationToken ct = default)
     {
         if (!Directory.Exists(gamePath)) return Err($"Game folder not found: {gamePath}");
@@ -3007,16 +3010,48 @@ public static class WolvenKitTools
         var scripts = scriptsFolder ?? Path.Combine(gamePath, "r6", "scripts");
         if (!Directory.Exists(scripts)) return Err($"Scripts folder not found: {scripts}");
 
+        var gameCacheDir = Path.Combine(gamePath, "r6", "cache");
+        var redscriptScc = SccInvocation.IsRedscriptScc(scc);
+        var pluginDirs = includePluginScripts ? SccInvocation.FindPluginScriptDirs(gamePath) : new List<string>();
+
         var tempDir = Path.Combine(Path.GetTempPath(), "wkmcp-typecheck-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
-        var outBundle = Path.Combine(tempDir, "typecheck.redscripts");
+        List<string> args;
+        try
+        {
+            if (redscriptScc)
+            {
+                // redscript 1.x scc ignores -outputCacheFile and always writes the bundle,
+                // its backup and its logs under <root> = parent of the FIRST -compile dir's
+                // parent. Make that root a temp sandbox holding a copy of the game's bundle.
+                var sandboxCache = Path.Combine(tempDir, "r6", "cache");
+                Directory.CreateDirectory(sandboxCache);
+                Directory.CreateDirectory(Path.Combine(tempDir, "r6", "scripts"));
+                var copied = 0;
+                foreach (var name in new[] { "final.redscripts", "final.redscripts.bk", "final.redscripts.ts" })
+                {
+                    var src = Path.Combine(gameCacheDir, name);
+                    if (!File.Exists(src)) continue;
+                    File.Copy(src, Path.Combine(sandboxCache, name));   // keeps mtime (redscript's freshness check)
+                    if (name != "final.redscripts.ts") copied++;
+                }
+                if (copied == 0)
+                {
+                    TryDeleteTempDir(tempDir);
+                    return Err($"No base script bundle in {gameCacheDir} (final.redscripts). Verify the game files.");
+                }
+            }
+            args = SccInvocation.BuildArgs(redscriptScc, tempDir, scripts, pluginDirs);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteTempDir(tempDir);
+            return Err($"Failed to prepare the type-check sandbox: {ex.Message}");
+        }
 
-        // Non-destructive guard: snapshot the real cache so we can confirm scc's
-        // -outputCacheFile redirect left it untouched.
-        var gameCache = Path.Combine(gamePath, "r6", "cache", "final.redscripts");
-        (long Size, DateTime Mtime)? before = File.Exists(gameCache)
-            ? (new FileInfo(gameCache).Length, File.GetLastWriteTimeUtc(gameCache))
-            : null;
+        // Non-destructive guard: snapshot the game's script cache and logs.
+        var gameLogsDir = Path.Combine(gamePath, "r6", "logs");
+        var before = SccInvocation.Snapshot(gameCacheDir, gameLogsDir);
 
         var psi = new ProcessStartInfo
         {
@@ -3027,11 +3062,7 @@ public static class WolvenKitTools
             RedirectStandardError = true,
             WorkingDirectory = Path.GetDirectoryName(scc)!,
         };
-        psi.ArgumentList.Add("-compile");
-        psi.ArgumentList.Add(scripts);
-        psi.ArgumentList.Add("-outputCacheFile");   // redirect output → temp (never r6/cache)
-        psi.ArgumentList.Add(outBundle);
-        psi.ArgumentList.Add("-no-exec");            // skip the post-compile deploy/exec phase (else it hangs)
+        foreach (var a in args) psi.ArgumentList.Add(a);
 
         using var proc = new Process { StartInfo = psi };
         var stdout = new StringBuilder();
@@ -3062,41 +3093,61 @@ public static class WolvenKitTools
         proc.WaitForExit();
 
         var combined = stdout.ToString() + "\n" + stderr.ToString();
+        // redscript 1.x writes the full report (with locations) to the sandbox log;
+        // prefer it, else parse the console output.
+        var diagSource = combined;
+        if (redscriptScc)
+        {
+            var sandboxLog = Path.Combine(tempDir, "r6", "logs", "redscript_rCURRENT.log");
+            try { if (File.Exists(sandboxLog)) diagSource = File.ReadAllText(sandboxLog); }
+            catch { /* console output still parsed */ }
+        }
         TryDeleteTempDir(tempDir);
 
         var warnings = new List<string>();
-
-        // Confirm scc did not write the game's cache.
-        if (before is { } b && File.Exists(gameCache))
-        {
-            var nowSize = new FileInfo(gameCache).Length;
-            var nowMtime = File.GetLastWriteTimeUtc(gameCache);
-            if (nowSize != b.Size || nowMtime != b.Mtime)
-                warnings.Add("The game's r6/cache/final.redscripts changed during the type-check — " +
-                             "unexpected (output is redirected with -outputCacheFile). Verify your " +
-                             "install and restore from final.redscripts.bk if needed.");
-        }
+        var changed = SccInvocation.Diff(before, SccInvocation.Snapshot(gameCacheDir, gameLogsDir));
+        if (changed.Count > 0)
+            warnings.Add("Files in the game's r6/cache or r6/logs changed during the type-check (" +
+                         string.Join(", ", changed) + ") — unexpected, the compile runs " +
+                         (redscriptScc ? "in a temp sandbox" : "with a temp output bundle") +
+                         ". Was the game launched meanwhile? If final.redscripts changed, restore " +
+                         "it from final.redscripts.bk or verify the game files.");
 
         // scc rejected the command line itself (wrong flag form) rather than the scripts.
         if (proc.ExitCode != 0 && SccDiagnostics.LooksLikeUsageError(combined)
             && !combined.Contains(".reds:", StringComparison.OrdinalIgnoreCase))
             return Err("scc rejected the command line (unexpected CLI form). Output:\n" + Truncate(combined, 4_000));
 
-        var diags = SccDiagnostics.Parse(combined);
+        // Diagnostics inside the RED4ext plugins' own scripts (Codeware, …) are kept
+        // apart: a standalone scc can't reproduce everything the plugins register
+        // with the in-game compiler, so they don't decide the verdict on your mods.
+        var all = SccDiagnostics.Parse(diagSource);
+        var pluginsRoot = Path.Combine(gamePath, "red4ext", "plugins");
+        bool InPlugins(SccDiagnostics.Diagnostic d) => SccInvocation.IsUnder(d.File, pluginsRoot);
+        var diags = all.Where(d => !InPlugins(d)).ToList();
+        var fwErrs = all.Where(d => InPlugins(d) && d.Severity == "error").ToList();
         var errs = diags.Where(d => d.Severity == "error").ToList();
         var warns = diags.Where(d => d.Severity == "warning").ToList();
-        var ok = proc.ExitCode == 0 && errs.Count == 0;
+        var ok = errs.Count == 0 && (proc.ExitCode == 0 || fwErrs.Count > 0);
+        var status = !ok ? "errors" : fwErrs.Count > 0 ? "partial" : "success";
         var cap = Math.Max(0, maxDiagnostics);
         if (errs.Count > cap) warnings.Add($"{errs.Count} errors found; returning the first {cap}.");
         if (warns.Count > cap) warnings.Add($"{warns.Count} warnings found; returning the first {cap}.");
+        if (fwErrs.Count > 0)
+            warnings.Add($"{fwErrs.Count} error(s) inside RED4ext plugin scripts (" +
+                         string.Join(", ", fwErrs.Select(d => SccInvocation.PluginName(d.File, pluginsRoot)).Distinct()) +
+                         "). A standalone scc can't fully reproduce the in-game compile, which also gets " +
+                         "registrations from the plugins: check the latest r6/logs/redscript_*.log from a real " +
+                         "launch. If that shows errors too, update the framework.");
 
         return JsonSerializer.Serialize(new
         {
             ok,
-            status = ok ? "success" : "errors",
-            summary = ok
-                ? $"Type-check passed: {scripts} (scc exit 0, {warns.Count} warning(s))"
-                : $"Type-check found {errs.Count} error(s), {warns.Count} warning(s) (scc exit {proc.ExitCode})",
+            status,
+            summary = (ok
+                ? $"Type-check passed: {scripts} ({warns.Count} warning(s))"
+                : $"Type-check found {errs.Count} error(s), {warns.Count} warning(s) (scc exit {proc.ExitCode})")
+                + (fwErrs.Count > 0 ? $"; {fwErrs.Count} error(s) in framework scripts (see warnings)" : ""),
             produced = Array.Empty<string>(),
             warnings,
             errors = Array.Empty<string>(),
@@ -3104,32 +3155,45 @@ public static class WolvenKitTools
             warningCount = warns.Count,
             diagnostics = new
             {
-                errors = errs.Take(cap).Select(d => RenderScc(d, scripts)),
-                warnings = warns.Take(cap).Select(d => RenderScc(d, scripts)),
+                errors = errs.Take(cap).Select(d => RenderScc(d, scripts, gamePath)),
+                warnings = warns.Take(cap).Select(d => RenderScc(d, scripts, gamePath)),
+                frameworkErrors = fwErrs.Take(cap).Select(d => RenderScc(d, scripts, gamePath)),
             },
+            frameworkErrorCount = fwErrs.Count,
             exitCode = proc.ExitCode,
             scriptsFolder = scripts,
-            note = "Non-destructive: compiled with -no-exec to a temp bundle; final.redscripts untouched.",
+            compiler = redscriptScc ? "redscript" : "legacy",
+            pluginScriptDirs = pluginDirs.Select(d => Path.GetRelativePath(gamePath, d)),
+            note = redscriptScc
+                ? "Non-destructive: compiled in a temp sandbox (copy of the base bundle); the game's r6/cache and r6/logs are untouched."
+                : "Non-destructive: compiled with -no-exec to a temp bundle; final.redscripts untouched.",
         }, JsonOpts);
     }
 
-    private static object RenderScc(SccDiagnostics.Diagnostic d, string scriptsRoot) => new
+    private static object RenderScc(SccDiagnostics.Diagnostic d, string scriptsRoot, string gamePath) => new
     {
         severity = d.Severity,
         code = d.Code,
-        file = RelativizeToScripts(d.File, scriptsRoot),
+        file = RelativizeToScripts(d.File, scriptsRoot, gamePath),
         line = d.Line,
         col = d.Col,
         message = d.Message,
     };
 
-    private static string? RelativizeToScripts(string? file, string scriptsRoot)
+    // Paths under the scripts folder become relative to it; other paths (e.g. a
+    // RED4ext plugin's Scripts) become relative to the game root.
+    private static string? RelativizeToScripts(string? file, string scriptsRoot, string? gamePath = null)
     {
         if (string.IsNullOrEmpty(file)) return file;
         var f = file.Replace('\\', '/');
-        var root = scriptsRoot.Replace('\\', '/').TrimEnd('/') + "/";
-        var idx = f.IndexOf(root, StringComparison.OrdinalIgnoreCase);
-        return idx >= 0 ? f[(idx + root.Length)..] : f;
+        foreach (var r in new[] { scriptsRoot, gamePath })
+        {
+            if (string.IsNullOrEmpty(r)) continue;
+            var root = r.Replace('\\', '/').TrimEnd('/') + "/";
+            var idx = f.IndexOf(root, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0) return f[(idx + root.Length)..];
+        }
+        return f;
     }
 
     private static void TryDeleteTempDir(string dir)

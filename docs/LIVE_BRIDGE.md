@@ -32,7 +32,7 @@ it falls back to the file transport. The mod, for its part, **always** listens o
 ## Prerequisites
 
 - **Cyberpunk 2077** running (the live layer acts on the running game).
-- **Cyber Engine Tweaks (CET)** 1.32+ — loads the Lua mod.
+- **Cyber Engine Tweaks (CET)** 1.32+ — loads the Lua mod. On game **2.51**, use CET **1.39.0+** (the first builds for that patch).
 - **RED4ext** 1.25+.
 - **RedSocket** (optional but recommended, for the ~1 ms TCP). Without it: file transport.
 

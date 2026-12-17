@@ -1430,20 +1430,23 @@ public static partial class ModdingTools
     private sealed record LogSource(string Name, string[] RelativePaths);
     private static readonly LogSource[] LogSources =
     {
+        // A '*' entry resolves to the newest matching file: since 2.51-era releases,
+        // RED4ext and the psiberx frameworks write one timestamped log per launch.
         new("redscript", new[] { @"r6\logs\redscript_rCURRENT.log", @"r6\logs\redscript.log" }),
-        new("RED4ext", new[] { @"red4ext\logs\red4ext.log" }),
-        new("ArchiveXL", new[] { @"red4ext\plugins\ArchiveXL\ArchiveXL.log" }),
-        new("TweakXL", new[] { @"red4ext\plugins\TweakXL\TweakXL.log" }),
-        new("Codeware", new[] { @"red4ext\plugins\Codeware\Codeware.log" }),
+        new("RED4ext", new[] { @"red4ext\logs\red4ext-*.log", @"red4ext\logs\red4ext.log" }),
+        new("ArchiveXL", new[] { @"red4ext\plugins\ArchiveXL\ArchiveXL-*.log", @"red4ext\plugins\ArchiveXL\ArchiveXL.log" }),
+        new("TweakXL", new[] { @"red4ext\plugins\TweakXL\TweakXL-*.log", @"red4ext\plugins\TweakXL\TweakXL.log" }),
+        new("Codeware", new[] { @"red4ext\plugins\Codeware\Codeware-*.log", @"red4ext\plugins\Codeware\Codeware.log" }),
         new("CET", new[] { @"bin\x64\plugins\cyber_engine_tweaks\cyber_engine_tweaks.log" }),
         new("REDmod", new[] { @"tools\redmod\bin\REDmodLog.txt" }),
     };
 
     // Knowledge base: known error pattern → problem + fix.
-    private sealed record KnownError(string Pattern, string Problem, string Fix);
+    // Severity feeds game_probe's verdict: "high" = broken, "medium" = degraded.
+    private sealed record KnownError(string Pattern, string Problem, string Fix, string Severity = "high");
     private static readonly KnownError[] ErrorKb =
     {
-        new("scc invocation failed|REDScript compilation has failed|compilation has failed",
+        new("scc invocation failed|REDScript compilation has failed|compilation has failed|Compilation failed: fatal errors",
             "redscript compilation failed — a .reds is invalid.",
             "The redscript log indicates the offending file:line. Fix or remove this mod; a single broken .reds blocks the whole compilation."),
         new("field with this name is already defined|already defined",
@@ -1461,6 +1464,10 @@ public static partial class ModdingTools
         new("Watchdog Timeout|watchdog timeout",
             "Watchdog timeout — loading too slow (antivirus or slow disk).",
             "Exclude the game folder from the antivirus, or increase the timeout in user.ini."),
+        new(@"expected pattern was not found|pattern (?:was )?not found|failed to find (?:the )?pattern|patch is not applied",
+            "A framework's binary patch didn't match this game version (typical right after a game patch).",
+            "Update the framework named in that log to a build for the current game version; until then the feature it patches stays disabled.",
+            "medium"),
         new("ValidateScripts|codeware.global.reds",
             "Script validation failed (often Codeware/stale cache).",
             "Clear r6/cache/, verify the game files, reinstall an up-to-date Codeware."),
@@ -1468,49 +1475,125 @@ public static partial class ModdingTools
 
     /// <summary>Structured log diagnosis — shared by diagnose_logs and game_probe.</summary>
     internal sealed record LogSourceResult(
-        string Source, string LogPath, int ErrorCount, string LastModified, IReadOnlyList<string> Errors);
+        string Source, string LogPath, int ErrorCount, string LastModified, IReadOnlyList<string> Errors,
+        bool Stale = false);
     internal sealed record LogDiagnosis(
         int LogsFound, int TotalErrors,
         IReadOnlyList<LogSourceResult> Sources,
         IReadOnlyList<(string Problem, string Fix)> Diagnoses);
 
     /// <summary>Core of diagnose_logs (no JSON, no validation): reads each known log,
-    /// extracts the trailing error lines and matches the knowledge base. Reused by game_probe.</summary>
+    /// extracts the trailing error lines and matches the knowledge base. Reused by game_probe.
+    /// A log last written before the game executable (i.e. before the last game update) is
+    /// reported as stale and kept out of the totals and diagnoses.</summary>
     internal static LogDiagnosis DiagnoseLogsCore(string gamePath, int maxPerSource = 30)
     {
         var sources = new List<LogSourceResult>();
         var allFixes = new Dictionary<string, string>(StringComparer.Ordinal);
         int totalErrors = 0, logsFound = 0;
-        var errRe = new System.Text.RegularExpressions.Regex(
-            @"\b(error|failed|exception|fatal|could not|cannot|invalid)\b",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var exe = Path.Combine(gamePath, "bin", "x64", "Cyberpunk2077.exe");
+        DateTime? gameUpdated = File.Exists(exe) ? File.GetLastWriteTimeUtc(exe) : null;
 
         foreach (var src in LogSources)
         {
-            var path = src.RelativePaths.Select(r => Path.Combine(gamePath, r)).FirstOrDefault(File.Exists);
+            var path = src.RelativePaths.Select(r => ResolveLogPath(gamePath, r)).FirstOrDefault(p => p is not null);
             if (path is null) continue;
             logsFound++;
             string[] lines;
             try { lines = File.ReadAllLines(path); } catch { continue; }
-            var errs = new List<string>();
-            for (var i = lines.Length - 1; i >= 0 && errs.Count < maxPerSource; i--)
-                if (errRe.IsMatch(lines[i])) errs.Add(lines[i].Trim());
-            errs.Reverse();
-            totalErrors += errs.Count;
+            var (errs, significant) = ExtractLogErrors(lines, maxPerSource);
+            var stale = gameUpdated is { } gu && File.GetLastWriteTimeUtc(path) < gu;
 
-            // Match the KB against the whole log (not just the error lines).
-            var joined = string.Join("\n", lines);
-            foreach (var k in ErrorKb)
-                if (System.Text.RegularExpressions.Regex.IsMatch(joined, k.Pattern,
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                    allFixes.TryAdd(k.Problem, k.Fix);
+            if (!stale)
+            {
+                totalErrors += errs.Count;
+                foreach (var k in ErrorKb)
+                    if (System.Text.RegularExpressions.Regex.IsMatch(significant, k.Pattern,
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                        allFixes.TryAdd(k.Problem, k.Fix);
+            }
 
             sources.Add(new LogSourceResult(
-                src.Name, path, errs.Count, File.GetLastWriteTime(path).ToString("u"), errs));
+                src.Name, path, errs.Count, File.GetLastWriteTime(path).ToString("u"), errs, stale));
         }
 
         var diagnoses = allFixes.Select(kv => (kv.Key, kv.Value)).ToList();
         return new LogDiagnosis(logsFound, totalErrors, sources, diagnoses);
+    }
+
+    /// <summary>Severity of a known diagnosis ("high" unless the knowledge base says otherwise).</summary>
+    internal static string DiagnosisSeverity(string problem)
+        => ErrorKb.FirstOrDefault(k => k.Problem == problem)?.Severity ?? "high";
+
+    /// <summary>A known-log path; a '*' in the file name resolves to the newest match.</summary>
+    internal static string? ResolveLogPath(string gamePath, string relative)
+    {
+        var full = Path.Combine(gamePath, relative);
+        var name = Path.GetFileName(full);
+        if (!name.Contains('*')) return File.Exists(full) ? full : null;
+        var dir = Path.GetDirectoryName(full)!;
+        if (!Directory.Exists(dir)) return null;
+        return Directory.EnumerateFiles(dir, name)
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .FirstOrDefault();
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex LogLevelToken = new(
+        @"\[\s*(?<lvl>TRACE|DEBUG|INFO|WARN|WARNING|ERROR|ERR|CRITICAL|FATAL)\s*(?:-[^\]]*)?\]",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex ErrorWords = new(
+        @"\b(error|failed|exception|fatal|could not|cannot|invalid)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    // A bare script path in a compiler's file listing (e.g. "r6\scripts\Mod\Error.reds").
+    private static readonly System.Text.RegularExpressions.Regex SourceListing = new(
+        @"\.(reds|script|swift|lua)\s*$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>Error lines (last <paramref name="max"/>, in order) + the text the knowledge
+    /// base is matched against. Leveled logs ("[ERROR - ts]", "[ts] [error]",
+    /// "[ts] [info    ] [pid]") are read by level: only error/critical/fatal headers are
+    /// errors, and unleveled continuation lines (redscript source snippets, file
+    /// listings) take their header's level. Unleveled logs fall back to error words.</summary>
+    internal static (List<string> Errors, string Significant) ExtractLogErrors(string[] lines, int max)
+    {
+        var leveled = lines.Any(l => LogLevelToken.IsMatch(l));
+        var errs = new List<string>();
+        if (!leveled)
+        {
+            for (var i = lines.Length - 1; i >= 0 && errs.Count < max; i--)
+                if (ErrorWords.IsMatch(lines[i])) errs.Add(lines[i].Trim());
+            errs.Reverse();
+            return (errs, string.Join("\n", lines));
+        }
+
+        var significant = new StringBuilder();
+        var current = "INFO";
+        var errorHeaders = new List<string>();
+        foreach (var line in lines)
+        {
+            var m = LogLevelToken.Match(line);
+            if (m.Success)
+            {
+                current = m.Groups["lvl"].Value.ToUpperInvariant() switch
+                {
+                    "ERR" or "ERROR" or "CRITICAL" or "FATAL" => "ERROR",
+                    "WARN" or "WARNING" => "WARN",
+                    _ => "INFO",
+                };
+                if (current == "ERROR") errorHeaders.Add(line.Trim());
+            }
+            else if (current == "INFO" && ErrorWords.IsMatch(line) && !SourceListing.IsMatch(line))
+            {
+                // Mixed logs (REDmod: "[INFO] …" + bare "Compile mod scripts failed!").
+                errorHeaders.Add(line.Trim());
+                significant.AppendLine(line);
+                continue;
+            }
+            if (current != "INFO") significant.AppendLine(line);
+        }
+        errs.AddRange(errorHeaders.Skip(Math.Max(0, errorHeaders.Count - max)));
+        return (errs, significant.ToString());
     }
 
     [McpServerTool(Name = "diagnose_logs", ReadOnly = true, Destructive = false, Idempotent = true)]
@@ -1543,6 +1626,7 @@ public static partial class ModdingTools
                 logPath = s.LogPath,
                 errorCount = s.ErrorCount,
                 lastModified = s.LastModified,
+                stale = s.Stale,
                 errors = s.Errors,
             }),
             diagnoses = d.Diagnoses.Select(x => new { problem = x.Problem, fix = x.Fix }),

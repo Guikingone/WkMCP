@@ -2,6 +2,53 @@
 
 Dates are those of the development sessions.
 
+## Unreleased — Cyberpunk 2.51 (168 -> 168 tools)
+
+Patch 2.51 (Dec 8 2026) came with new builds of the modding stack: redscript 1.0.x, RED4ext 1.32,
+CET 1.39, ArchiveXL 1.29, TweakXL 1.13 and Codeware 1.22. This release adapts the tools that read
+that stack's output, verified against a real 2.51 install. **The daemon stays on WolvenKit
+10.0.0-beta.1.** WolvenKit's 2.51 update (upstream PR #3350, with the hash databases still
+missing, and #3351 for sector version 62) wasn't on NuGet yet, so the daemon bump is deferred.
+
+- **`type_check_scripts` — non-destructive again (safety fix).** redscript 1.x replaces
+  `engine/tools/scc.exe` (adding `scc_lib.dll`), and its CLI silently **ignores
+  `-outputCacheFile`**. So a type-check that *succeeded* would have overwritten the game's
+  `r6/cache/final.redscripts`. It also always wrote `final.redscripts.bk` and rotated the
+  game's `r6/logs/redscript_*.log` (keeping 4). With redscript's scc, the tool now compiles in
+  a temp sandbox: scc derives its root from the first `-compile` folder, so that folder is an
+  empty sandbox `r6/scripts` next to a copy of the bundle, and the real folders follow. The
+  legacy CDPR scc keeps the old `-outputCacheFile` form. The guard now snapshots all of
+  `r6/cache` and `r6/logs`, not only `final.redscripts`. Verified on 2.51: byte-identical
+  before and after.
+- **`type_check_scripts` — compiles the RED4ext plugins' `Scripts` folders** (new
+  `includePluginScripts`, default `true`), as the game does at launch. Codeware types
+  (`LocalizationSystem`, `KeyInputEvent`, …) no longer show up as false `UNRESOLVED_*` errors:
+  56 → 0 on the test install. Errors inside `red4ext/plugins/` are reported apart, under
+  `frameworkErrors`/`frameworkErrorCount`, with a warning (`status: partial`), because a
+  standalone scc can't reproduce what plugins register with the in-game compiler. New output
+  fields: `compiler`, `pluginScriptDirs`.
+- **`SccDiagnostics` parses redscript 1.x's rustc-style output** (`error[CODE]: msg` +
+  ` --> file:line:col`). Before, `code`/`file`/`line`/`col` were all `null`, and the
+  `Compilation failed: fatal errors found` summary counted as an extra error.
+- **`diagnose_logs` / `game_probe` log reading:**
+  - Timestamped per-launch logs are resolved to the newest (`red4ext-<date>.log`,
+    `ArchiveXL-<date>.log`, `TweakXL-…`, `Codeware-…`). The fixed names were no longer found,
+    so only 3 of 7 sources were read.
+  - Leveled logs are read by level, so redscript 1.x source snippets such as
+    `8 | public native static func Error(…)` are no longer errors.
+  - The known-error base only matches warning/error text, so a *successful* compile's file
+    listing that names `Codeware.Global.reds` no longer reports "script validation failed".
+    The redscript KB entry also recognizes 1.x's `Compilation failed: fatal errors`.
+  - Logs older than `Cyberpunk2077.exe` are flagged `stale: true` and kept out of the totals
+    and diagnoses, so a pre-patch `REDmodLog.txt` no longer makes `game_probe` say "broken".
+  - New known error: a framework's binary pattern didn't match the game ("expected pattern was
+    not found", e.g. ArchiveXL 1.29.1's WorldWidgetComponent patch on 2.51). Severity
+    **medium**, so the `game_probe` verdict is *degraded*, not *broken*. Known errors now carry
+    a severity.
+- **`game_probe` crash scan** no longer reports redscript/RED4ext's `fatal errors found` (a
+  script compile failure) as a crash.
+- Docs: 2.51 minimum framework versions in `docs/USER_GUIDE.md` and `docs/LIVE_BRIDGE.md`.
+
 ## Unreleased — WolvenKit 10.0.0-beta.1 / Cyberpunk 2.5 (168 -> 168 tools)
 
 Bumps the daemon from WolvenKit 8.18.0 to **10.0.0-beta.1**, the first WolvenKit release with
