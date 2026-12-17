@@ -58,7 +58,8 @@ public static class ProbeTools
         new(@"has crashed|application crashed|game crashed|the game has stopped",
             "crash report",
             "A crash was logged — inspect the surrounding lines for the faulting module."),
-        new("Fatal [Ee]rror|FATAL",
+        // Not redscript's "fatal errors found" (a compile failure, which diagnose_logs covers).
+        new(@"fatal error(?!s found)|\[\s*fatal\s*\]|\bFATAL\b(?! errors found)",
             "fatal error",
             "A fatal error was logged — inspect the surrounding lines to identify the offending module."),
     };
@@ -216,7 +217,7 @@ public static class ProbeTools
 
         // Known log diagnoses already carry a concrete fix.
         foreach (var (problem, fix) in logs.Diagnoses)
-            issues.Add(new("high", "logs", problem, fix));
+            issues.Add(new(ModdingTools.DiagnosisSeverity(problem), "logs", problem, fix));
 
         // Recent crash signals (within the window).
         foreach (var s in crashSignals.Where(s => s.Recent).Take(5))
@@ -365,6 +366,7 @@ public static class ProbeTools
                     logPath = s.LogPath,
                     errorCount = s.ErrorCount,
                     lastModified = s.LastModified,
+                    stale = s.Stale,
                     errors = s.Errors,
                 }),
                 diagnoses = logs.Diagnoses.Select(x => new { problem = x.Problem, fix = x.Fix }),

@@ -18,6 +18,10 @@ public class ProbeToolsTests
     [InlineData("the game has stopped working", true)]
     [InlineData("[info] ArchiveXL loaded 12 archives", false)]
     [InlineData("warning: deprecated API used", false)]
+    // redscript 1.x / RED4ext on 2.51: a script compile failure, not a crash.
+    [InlineData("[ERROR - 2026-12-17T09:05:33Z] Compilation failed: fatal errors found", false)]
+    [InlineData("[2026-12-17 16:35:24.388] [warning ] [ 43740] [RED4ext] scc invocation failed with an error: fatal errors found", false)]
+    [InlineData("[2026-12-17 16:35:24.388] [fatal] [ 43740] [RED4ext] boom", true)]
     public void ClassifyCrashText_matches_only_real_crash_markers(string line, bool expected)
         => Assert.Equal(expected, ProbeTools.ClassifyCrashText(line) is not null);
 

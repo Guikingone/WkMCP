@@ -34,6 +34,15 @@ This guide targets **Windows** (the end-to-end validated platform, with Cyberpun
    This installs `cp77tools` in `~\.dotnet\tools\`.
 5. **Claude**: Claude Desktop or Claude Code (the MCP client that will drive the tools).
 
+> **Game patch 2.51.** WkMCP's offline tools work with the 2.51 game files, but
+> WolvenKit 10.0.0-beta.1 predates 2.51. Until a WolvenKit release with 2.51 support
+> ships, assets new in 2.51 may show unresolved hashes, and newer world sectors may
+> not parse. If you mod a 2.51 game, use framework builds made for 2.51 or later:
+> **RED4ext 1.32.0+**, **Cyber Engine Tweaks 1.39.0+** (needed for the `live_*`
+> tools), **ArchiveXL 1.29.0+**, **TweakXL 1.13.0+**, **Codeware 1.22.0+**.
+> `game_probe` / `diagnose_logs` flag a framework whose binary patterns don't match
+> the game.
+
 > macOS (**experimental**, build-from-source only): the project can be built on
 > Apple Silicon by rebuilding `libkraken.dylib` — see `native/README.md`. Texture
 > conversion and Wwise audio are not supported there. This guide targets Windows,
